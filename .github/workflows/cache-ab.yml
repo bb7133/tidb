@@ -1,0 +1,98 @@
+# Experiment only (bb7133/tidb fork, never for upstream): compare the current
+# dependency cache (Swatinem/rust-cache) with mr-boxington (mbx) on the
+# `build` job of the multi-keyspace CI (cargo build --locked -p tidb-server).
+#
+# ab/phase selects what a run does:
+#   seed       one job per tool builds and SAVES its cache
+#   measure-*  three jobs per tool restore that cache (no save) and build
+name: cache-ab
+
+on:
+  pull_request:
+    branches: [ab-base]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TZ: Asia/Shanghai
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      phase: ${{ steps.p.outputs.phase }}
+      trials: ${{ steps.p.outputs.trials }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: ab
+      - id: p
+        run: |
+          phase=$(cat ab/phase)
+          echo "phase=$phase" >> "$GITHUB_OUTPUT"
+          if [ "$phase" = seed ]; then echo 'trials=[1]'; else echo 'trials=[1,2,3]'; fi >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    name: ${{ needs.plan.outputs.phase }} ${{ matrix.tool }} ${{ matrix.trial }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [rust-cache, mbx]
+        trial: ${{ fromJSON(needs.plan.outputs.trials) }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # Make the pinned toolchain the default too, so tools that run rustc
+          # outside rust/ (the mbx action's cache key) see the same compiler.
+          rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustc -V
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+
+      # A: what the multi-keyspace CI uses today.
+      - if: matrix.tool == 'rust-cache'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: build
+          save-if: ${{ needs.plan.outputs.phase == 'seed' }}
+      - if: matrix.tool == 'rust-cache'
+        name: Build tidb-server (cargo)
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --locked -p tidb-server
+
+      # B: mbx with its action's defaults (GitHub Actions cache, target payload).
+      - if: matrix.tool == 'mbx'
+        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          working-directory: rust
+          save-on-pull-request: ${{ needs.plan.outputs.phase == 'seed' }}
+      - if: matrix.tool == 'mbx'
+        name: Build tidb-server (mbx)
+        run: mbx build --locked -p tidb-server
+      - if: matrix.tool == 'mbx' && always()
+        name: mbx explain
+        run: mbx explain --last || true
+
+      - name: Disk usage
+        if: always()
+        run: |
+          df -h /
+          du -sh target || true
+          du -sh ~/.cache/mbx 2>/dev/null || true
