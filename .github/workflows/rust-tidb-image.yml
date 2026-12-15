@@ -1,0 +1,215 @@
+# Builds a container image of the Rust tidb-server (siddontang/tidb), for the
+# internal test infrastructure (TCMS test plans, tidb-operator).
+#
+#   build  rockylinux:9 container  cargo build --release -p tidb-server
+#   image  ubuntu-latest           FROM tidb-base, push to ghcr.io, smoke test
+#
+# The image follows PingCAP's own TiDB image (PingCAP-QE/artifacts,
+# dockerfiles/products/tidb/tidb.Dockerfile): the binary at /tidb-server on top
+# of ghcr.io/pingcap-qe/bases/tidb-base (Rocky Linux 9, with the bash that
+# tidb-operator's start script needs). The binary is built on Rocky Linux 9 so
+# it links against the same glibc and OpenSSL as the base.
+#
+# The code built is always siddontang/tidb (default: branch multi-keyspace),
+# not the branch this file lives on, so this branch never needs to follow
+# multi-keyspace.
+#
+# Image: ghcr.io/<owner>/tidb-rust:<commit>[-nextgen], plus the moving tag
+# multi-keyspace[-nextgen] when the default branch is built.
+name: rust-tidb-image
+
+on:
+  push:
+    branches: [mk/image]
+    paths: [".github/workflows/rust-tidb-image.yml"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "siddontang/tidb branch, tag or commit to build"
+        default: multi-keyspace
+      nextgen:
+        description: "Next Generation kernel (cargo feature nextgen)"
+        type: boolean
+        default: false
+      version:
+        description: "TiDB release version (empty: v9.0.0-rust-<commit>, or vYY.M.0-rust-<commit> for nextgen)"
+        default: ""
+
+concurrency:
+  group: rust-tidb-image-${{ inputs.ref || 'multi-keyspace' }}-${{ inputs.nextgen || false }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE_REPO: siddontang/tidb
+  SOURCE_REF: ${{ inputs.ref || 'multi-keyspace' }}
+  NEXTGEN: ${{ inputs.nextgen || false }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    container: rockylinux:9
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: System packages
+        # git before checkout, so the checkout is a real clone. protoc comes
+        # from upstream below: Rocky 9's protobuf-compiler is 3.14.
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git gcc gcc-c++ make cmake clang perl-core openssl-devel pkgconf-pkg-config unzip xz findutils which
+          df -h / "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          fetch-depth: 1
+      - name: protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-linux-x86_64.zip
+          echo "a3f094363cd205c6f7af0d1b9305cb4c8517043f265cdb188f098cae93e8b217  /tmp/protoc.zip" | sha256sum -c -
+          unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          protoc --version
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        working-directory: rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          rustup toolchain install
+          rustc --version
+          # rust/.cargo/config.toml asks for 12 jobs; use what the runner has.
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - name: Version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          commit=$(git rev-parse HEAD)
+          short=${commit:0:10}
+          version=$INPUT_VERSION
+          tag=$short
+          if [ "$NEXTGEN" = true ]; then
+            tag=$short-nextgen
+            # The nextgen kernel accepts only vYY.M.patch[-pre] (see
+            # build_tidbx_release_version in tidb-mysql).
+            [ -n "$version" ] || version="v$(date -u +%y).$(date -u +%-m).0-rust-$short"
+          else
+            [ -n "$version" ] || version="v9.0.0-rust-$short"
+          fi
+          {
+            echo "commit=$commit"
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "TIDB_RELEASE_VERSION=$version"
+            echo "TIDB_GIT_HASH=$commit"
+            echo "TIDB_GIT_BRANCH=$SOURCE_REF"
+            echo "TIDB_BUILD_TS=$(date -u '+%Y-%m-%d %H:%M:%S')"
+          } >> "$GITHUB_ENV"
+          echo "commit=$commit tag=$tag version=$version"
+      # Third-party dependencies only; one cache per kernel.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: image-${{ env.NEXTGEN == 'true' && 'nextgen' || 'classic' }}
+      - name: Build tidb-server (release)
+        working-directory: rust
+        run: |
+          features=()
+          [ "$NEXTGEN" = true ] && features=(--features nextgen)
+          cargo build --locked --release -p tidb-server "${features[@]}"
+          ls -l target/release/tidb-server
+          ldd target/release/tidb-server
+          target/release/tidb-server -V
+          cp target/release/tidb-server "$GITHUB_WORKSPACE/tidb-server"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tidb-server
+          path: tidb-server
+          retention-days: 3
+      - name: Disk usage
+        if: always()
+        run: df -h / "$GITHUB_WORKSPACE" && du -sh rust/target || true
+
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      COMMIT: ${{ needs.build.outputs.commit }}
+      TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+      # The base of PingCAP's own TiDB image as of 2026-12-15.
+      BASE_IMG: ghcr.io/pingcap-qe/bases/tidb-base:v2026.12.13-2.g9319e2c
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tidb-server
+          path: ctx
+      - name: Build image
+        run: |
+          image=ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/tidb-rust
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          cat > ctx/Dockerfile <<'EOF'
+          # syntax=docker/dockerfile:1
+          ARG BASE_IMG
+          FROM $BASE_IMG
+          COPY --chmod=755 tidb-server /tidb-server
+          EXPOSE 4000
+          ENTRYPOINT ["/tidb-server"]
+          EOF
+          docker build --platform linux/amd64 --build-arg BASE_IMG="$BASE_IMG" \
+            --label "org.opencontainers.image.source=https://github.com/$SOURCE_REPO" \
+            --label org.opencontainers.image.revision="$COMMIT" \
+            --label org.opencontainers.image.version="$VERSION" \
+            -t "$image:$TAG" ctx
+      - name: Smoke test (unistore, SQL on port 4000)
+        run: |
+          docker run --rm --entrypoint ldd "$IMAGE:$TAG" /tidb-server || true
+          docker run --rm "$IMAGE:$TAG" -V
+          docker run -d --name tidb -p 4000:4000 "$IMAGE:$TAG" --store=unistore --path=/tmp/tidb
+          for _ in $(seq 1 90); do
+            if mysql -h 127.0.0.1 -P 4000 -u root -e 'select tidb_version()\G' 2>/dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          docker logs tidb 2>&1 | tail -n 40
+          docker rm -f tidb
+          [ "${ok:-}" = 1 ]
+      - name: Push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+          if [ "$SOURCE_REF" = multi-keyspace ]; then
+            moving=multi-keyspace
+            case "$TAG" in *-nextgen) moving=multi-keyspace-nextgen ;; esac
+            docker tag "$IMAGE:$TAG" "$IMAGE:$moving"
+            docker push "$IMAGE:$moving"
+          fi
+          {
+            echo "### Image"
+            echo
+            echo "\`$IMAGE:$TAG\`"
+            echo
+            echo "- source: $SOURCE_REPO@$COMMIT ($SOURCE_REF)"
+            echo "- release version: $VERSION"
+            echo "- base: $BASE_IMG"
+          } >> "$GITHUB_STEP_SUMMARY"
