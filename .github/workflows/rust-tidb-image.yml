@@ -200,12 +200,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$TAG"
+          # The first push into a new package was once refused ("denied") after
+          # every layer was uploaded; the same push succeeded on a retry.
+          push() {
+            for attempt in 1 2 3; do
+              docker push "$1" && return 0
+              echo "push of $1 failed (attempt $attempt)"; sleep 20
+            done
+            return 1
+          }
+          push "$IMAGE:$TAG"
           if [ "$SOURCE_REF" = multi-keyspace ]; then
             moving=multi-keyspace
             case "$TAG" in *-nextgen) moving=multi-keyspace-nextgen ;; esac
             docker tag "$IMAGE:$TAG" "$IMAGE:$moving"
-            docker push "$IMAGE:$moving"
+            push "$IMAGE:$moving"
           fi
           {
             echo "### Image"
