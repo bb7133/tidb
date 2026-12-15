@@ -85,7 +85,10 @@ jobs:
         working-directory: rust
         run: |
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # Not $GITHUB_PATH: rockylinux:9 declares no PATH in its image
+          # config, so in a container job the runner would replace PATH with
+          # the added directory alone (no bash for the next steps).
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$GITHUB_ENV"
           . "$HOME/.cargo/env"
           rustup toolchain install
           rustc --version
