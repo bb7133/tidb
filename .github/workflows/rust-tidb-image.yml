@@ -187,7 +187,11 @@ jobs:
         run: |
           docker run --rm --entrypoint ldd "$IMAGE:$TAG" /tidb-server || true
           docker run --rm "$IMAGE:$TAG" -V
-          docker run -d --name tidb -p 4000:4000 "$IMAGE:$TAG" --store=unistore --path=/tmp/tidb
+          args=(--store=unistore --path=/tmp/tidb)
+          # The nextgen kernel refuses to start without a keyspace (Go's
+          # "keyspace name or standby mode is required for nextgen TiDB").
+          case "$TAG" in *-nextgen) args+=(--keyspace-name=SYSTEM) ;; esac
+          docker run -d --name tidb -p 4000:4000 "$IMAGE:$TAG" "${args[@]}"
           for _ in $(seq 1 90); do
             if mysql -h 127.0.0.1 -P 4000 -u root -e 'select tidb_version()\G' 2>/dev/null; then ok=1; break; fi
             sleep 2
