@@ -29,9 +29,12 @@ on:
       split_table:
         description: tidb-server split-table (pre-split a region per new table)
         default: "true"
+      setup_sql:
+        description: SQL run once before the corpus (e.g. set global ...)
+        default: ""
 
 concurrency:
-  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}
+  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}-${{ inputs.setup_sql }}
   cancel-in-progress: true
 
 permissions:
@@ -55,7 +58,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
       - name: System packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang psmisc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang psmisc mysql-client
       - name: Toolchain (pinned by rust/rust-toolchain.toml)
         working-directory: rust
         run: |
@@ -108,6 +111,7 @@ jobs:
           IT_TESTS: ${{ inputs.tests }}
           IT_NEW_COLLATION: ${{ inputs.new_collation || 'y' }}
           IT_SPLIT_TABLE: ${{ inputs.split_table || 'true' }}
+          IT_SETUP_SQL: ${{ inputs.setup_sql }}
           # mysql-tester prints "run test [...] ok" only at info level.
           LOG_LEVEL: info
         run: |
@@ -147,6 +151,11 @@ jobs:
           done
           [ $ready = 1 ] || { echo "tidb-server not ready after 900 s"; exit 1; }
           echo "tidb-server accepts connections after ${i}s"
+          sql() { mysql -h127.0.0.1 -P4000 -uroot --table "$@"; }
+          sql -e "select @@global.tidb_redact_log, @@global.tidb_enable_non_prepared_plan_cache, @@global.tidb_ddl_enable_fast_reorg, @@global.tidb_cloud_storage_uri" || true
+          if [ -n "${IT_SETUP_SQL:-}" ]; then echo "setup SQL: $IT_SETUP_SQL"; sql -e "$IT_SETUP_SQL" || echo "setup SQL failed"; fi
+          # One plan before the corpus, to compare with its recorded plans.
+          sql -e "create database it_probe; use it_probe; create table t(a int); explain format='plan_tree' select * from t where a < 1; drop database it_probe;" || true
           start=$SECONDS
           ./run-tests.sh -P 4000 -d "$IT_NEW_COLLATION" ${IT_TESTS:+-t "$IT_TESTS"}
           rc=$?
