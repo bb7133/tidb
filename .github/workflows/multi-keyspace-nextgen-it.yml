@@ -23,9 +23,15 @@ on:
       tests:
         description: integrationtest cases to run (empty = all)
         default: ""
+      new_collation:
+        description: run-tests.sh -d (y = new collation, all cases; n = collation cases only, disabled)
+        default: "y"
+      split_table:
+        description: tidb-server split-table (pre-split a region per new table)
+        default: "true"
 
 concurrency:
-  group: multi-keyspace-nextgen-it-${{ github.ref }}
+  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}
   cancel-in-progress: true
 
 permissions:
@@ -100,6 +106,8 @@ jobs:
         continue-on-error: true
         env:
           IT_TESTS: ${{ inputs.tests }}
+          IT_NEW_COLLATION: ${{ inputs.new_collation || 'y' }}
+          IT_SPLIT_TABLE: ${{ inputs.split_table || 'true' }}
           # mysql-tester prints "run test [...] ok" only at info level.
           LOG_LEVEL: info
         run: |
@@ -120,7 +128,14 @@ jobs:
           #!/usr/bin/env bash
           set -u
           "$TIDB_SERVER" -V
-          "$TIDB_SERVER" -P 4000 -status 10080 -config disable_new_collation.toml \
+          # The config run-tests.sh would pick for -d; first bootstrap fixes the collation mode.
+          if [ "$IT_NEW_COLLATION" = n ]; then cfg=disable_new_collation.toml; else cfg=config.toml; fi
+          if [ "$IT_SPLIT_TABLE" = false ]; then
+            { echo "split-table = false"; cat "$cfg"; } > "$RUNNER_TEMP/it-config.toml"
+            cfg="$RUNNER_TEMP/it-config.toml"
+          fi
+          echo "tidb-server config: $cfg"
+          "$TIDB_SERVER" -P 4000 -status 10080 -config "$cfg" \
             -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
             > tidb-server.log 2>&1 &
           pid=$!
@@ -133,7 +148,7 @@ jobs:
           [ $ready = 1 ] || { echo "tidb-server not ready after 900 s"; exit 1; }
           echo "tidb-server accepts connections after ${i}s"
           start=$SECONDS
-          ./run-tests.sh -P 4000 -d n ${IT_TESTS:+-t "$IT_TESTS"}
+          ./run-tests.sh -P 4000 -d "$IT_NEW_COLLATION" ${IT_TESTS:+-t "$IT_TESTS"}
           rc=$?
           echo "corpus took $((SECONDS - start))s, exit $rc"
           if kill -0 $pid 2>/dev/null; then echo "tidb-server still running"; else echo "tidb-server DIED during the run"; fi
@@ -153,7 +168,7 @@ jobs:
           ok=$(grep -c 'run test \[[^]]*\] ok' "$out" || true)
           err=$(grep -c 'run test \[[^]]*\] err' "$out" || true)
           {
-            echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG)"
+            echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG, -d ${{ inputs.new_collation || 'y' }}, split-table ${{ inputs.split_table || 'true' }})"
             echo "passed: $ok, failed: $err"
             echo
             echo '```'
@@ -161,6 +176,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "passed=$ok failed=$err"
+          grep -E 'tests failed|corpus took|accepts connections|tidb-server (still|DIED)' "$out" || true
           echo "--- tail of tidb-server log"; tail -50 tests/integrationtest/tidb-server.log || true
       - name: Collect logs
         if: always()
