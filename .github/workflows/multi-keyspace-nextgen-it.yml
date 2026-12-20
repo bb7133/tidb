@@ -27,14 +27,17 @@ on:
         description: run-tests.sh -d (y = new collation, all cases; n = collation cases only, disabled)
         default: "y"
       split_table:
-        description: tidb-server split-table (pre-split a region per new table)
-        default: "true"
+        description: tidb-server split-table (pre-split a region per new table; "true" makes each CREATE TABLE wait 40 s on this storage)
+        default: "false"
       setup_sql:
-        description: SQL run once before the corpus (e.g. set global ...)
-        default: ""
+        description: SQL run once before the corpus
+        default: "set global tidb_redact_log = off"
+      skip:
+        description: cases left out of a full run, space-separated ("none" = run all)
+        default: ddl/bdr_mode
 
 concurrency:
-  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}-${{ inputs.setup_sql }}
+  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}-${{ inputs.setup_sql }}-${{ inputs.skip }}
   cancel-in-progress: true
 
 permissions:
@@ -110,8 +113,11 @@ jobs:
         env:
           IT_TESTS: ${{ inputs.tests }}
           IT_NEW_COLLATION: ${{ inputs.new_collation || 'y' }}
-          IT_SPLIT_TABLE: ${{ inputs.split_table || 'true' }}
-          IT_SETUP_SQL: ${{ inputs.setup_sql }}
+          IT_SPLIT_TABLE: ${{ inputs.split_table || 'false' }}
+          IT_SETUP_SQL: ${{ inputs.setup_sql || 'set global tidb_redact_log = off' }}
+          # ddl/bdr_mode stops at an ADD INDEX that next-gen refuses without global sort and
+          # leaves the cluster in a BDR role, which fails every later DROP/TRUNCATE.
+          IT_SKIP: ${{ inputs.skip || 'ddl/bdr_mode' }}
           # mysql-tester prints "run test [...] ok" only at info level.
           LOG_LEVEL: info
         run: |
@@ -156,6 +162,11 @@ jobs:
           if [ -n "${IT_SETUP_SQL:-}" ]; then echo "setup SQL: $IT_SETUP_SQL"; sql -e "$IT_SETUP_SQL" || echo "setup SQL failed"; fi
           # One plan before the corpus, to compare with its recorded plans.
           sql -e "create database it_probe; use it_probe; create table t(a int); explain format='plan_tree' select * from t where a < 1; drop database it_probe;" || true
+          if [ -z "${IT_TESTS:-}" ] && [ -n "${IT_SKIP:-}" ] && [ "$IT_SKIP" != none ]; then
+            IT_TESTS=$(cd t && find . -name '*.test' | sed 's|^\./||; s|\.test$||' | LC_ALL=C sort \
+              | grep -vxF -f <(tr ' ' '\n' <<< "$IT_SKIP"))
+            echo "skipping: $IT_SKIP ($(wc -w <<< "$IT_TESTS") cases left)"
+          fi
           start=$SECONDS
           ./run-tests.sh -P 4000 -d "$IT_NEW_COLLATION" ${IT_TESTS:+-t "$IT_TESTS"}
           rc=$?
@@ -177,7 +188,7 @@ jobs:
           ok=$(grep -c 'run test \[[^]]*\] ok' "$out" || true)
           err=$(grep -c 'run test \[[^]]*\] err' "$out" || true)
           {
-            echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG, -d ${{ inputs.new_collation || 'y' }}, split-table ${{ inputs.split_table || 'true' }})"
+            echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG, -d ${{ inputs.new_collation || 'y' }}, split-table ${{ inputs.split_table || 'false' }}, skip: ${{ inputs.skip || 'ddl/bdr_mode' }})"
             echo "passed: $ok, failed: $err"
             echo
             echo '```'
