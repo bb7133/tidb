@@ -1,0 +1,132 @@
+# Proof of concept: upstream's SQL integration corpus (tests/integrationtest)
+# against the Rust tidb-server (nextgen kernel) on a next-gen cluster:
+# 3 PD + 3 TiKV (cloud storage engine) + tikv-worker + MinIO, started by
+# upstream's tests/realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh,
+# the same script PingCAP's next-gen CI uses for this suite.
+#
+# The PD and TiKV binaries come from PingCAP's public OCI artifact registry
+# (anonymous pull, no secret). The newest next-gen builds there are from
+# late 2025, older than the code under test. Report-only.
+name: multi-keyspace-nextgen-it
+
+on:
+  push:
+    branches: [mk/nextgen-it]
+  workflow_dispatch:
+    inputs:
+      pd_tag:
+        description: tag of tikv/pd/package
+        default: master-next-gen_linux_amd64
+      tikv_tag:
+        description: tag of tikv/tikv/package (tikv-server and tikv-worker)
+        default: v8.5.4-nextgen.202510.10_linux_amd64
+      tests:
+        description: integrationtest cases to run (empty = all)
+        default: ""
+
+concurrency:
+  group: multi-keyspace-nextgen-it-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
+  PD_TAG: ${{ inputs.pd_tag || 'master-next-gen_linux_amd64' }}
+  TIKV_TAG: ${{ inputs.tikv_tag || 'v8.5.4-nextgen.202510.10_linux_amd64' }}
+
+jobs:
+  integrationtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang psmisc
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        working-directory: rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: nextgen-it
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build tidb-server (nextgen kernel)
+        working-directory: rust
+        run: |
+          cargo build --locked -p tidb-server --features nextgen --profile gate
+          ls -la target/gate/tidb-server
+          echo "TIDB_SERVER=$PWD/target/gate/tidb-server" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Download PD, TiKV and tikv-worker
+        run: |
+          mkdir -p bin
+          layer() { # <repo> <tag> <title regex> -> extracts the tarball into bin/
+            local digest
+            digest=$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+                "$OCI_HUB/$1/manifests/$2" | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          print(next(l["digest"] for l in m["layers"]
+                     if re.match(sys.argv[1], l["annotations"]["org.opencontainers.image.title"])))' "$3")
+            curl -fsSL --retry 3 "$OCI_HUB/$1/blobs/$digest" | tar xz -C bin
+          }
+          layer tikv/pd/package "$PD_TAG" '^pd-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-worker-v.*\.tar\.gz$'
+          ls -la bin
+          bin/pd-server -V; bin/tikv-server -V; bin/tikv-worker -V || true
+      - name: Integration tests (report-only)
+        id: it
+        continue-on-error: true
+        run: |
+          # The cluster script ends with `make failpoint-disable` (a Go-tree
+          # step that does not apply here); skip it without editing the script.
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
+          chmod +x "$RUNNER_TEMP/shim/make"
+          export PATH="$RUNNER_TEMP/shim:$PATH"
+          ulimit -n 65536 || ulimit -n 8192
+          set -o pipefail
+          timeout --signal=INT 120m \
+            tests/integrationtest/run-tests-next-gen.sh -s "$TIDB_SERVER" -d n ${{ inputs.tests }} 2>&1 | tee "$RUNNER_TEMP/it.out"
+      - name: Summary
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/it.out"
+          ok=$(grep -c 'run test \[.*\] ok' "$out" || true)
+          err=$(grep -c 'run test \[.*\] err' "$out" || true)
+          {
+            echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG)"
+            echo "passed: $ok, failed: $err"
+            echo
+            echo '```'
+            grep -o 'run test \[[^]]*\] err: .\{0,200\}' "$out" | head -100 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "passed=$ok failed=$err"
+          echo "--- tail of tidb-server log"; tail -50 tests/integrationtest/integration-test.out || true
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cp "$RUNNER_TEMP/it.out" tests/integrationtest/*.log tests/integrationtest/integration-test.out "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          ls -la "$RUNNER_TEMP/logs"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: nextgen-it-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
