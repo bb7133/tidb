@@ -70,6 +70,13 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Build mysql-tester (the commit run-tests.sh pins)
+        working-directory: tests/integrationtest
+        run: |
+          rev=$(grep -o 'mysql-tester/src@[0-9a-f]*' run-tests.sh | head -1 | cut -d@ -f2)
+          GOBIN=$PWD go install "github.com/pingcap/mysql-tester/src@$rev"
+          mv src mysql_tester
+          ls -la mysql_tester
       - name: Download PD, TiKV and tikv-worker
         run: |
           mkdir -p bin
@@ -115,7 +122,7 @@ jobs:
           "$TIDB_SERVER" -V
           "$TIDB_SERVER" -P 4000 -status 10080 -config disable_new_collation.toml \
             -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
-            > integration-test.out 2>&1 &
+            > tidb-server.log 2>&1 &
           pid=$!
           ready=0
           for i in $(seq 1 900); do
@@ -154,12 +161,12 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "passed=$ok failed=$err"
-          echo "--- tail of tidb-server log"; tail -50 tests/integrationtest/integration-test.out || true
+          echo "--- tail of tidb-server log"; tail -50 tests/integrationtest/tidb-server.log || true
       - name: Collect logs
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          cp "$RUNNER_TEMP/it.out" tests/integrationtest/*.log tests/integrationtest/integration-test.out "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          cp "$RUNNER_TEMP/it.out" tests/integrationtest/*.log tests/integrationtest/integration-test.out tests/integrationtest/mysql-tester.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
           ls -la "$RUNNER_TEMP/logs"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
