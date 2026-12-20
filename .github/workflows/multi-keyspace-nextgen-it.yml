@@ -91,6 +91,10 @@ jobs:
       - name: Integration tests (report-only)
         id: it
         continue-on-error: true
+        env:
+          IT_TESTS: ${{ inputs.tests }}
+          # mysql-tester prints "run test [...] ok" only at info level.
+          LOG_LEVEL: info
         run: |
           # The cluster script ends with `make failpoint-disable` (a Go-tree
           # step that does not apply here); skip it without editing the script.
@@ -98,16 +102,49 @@ jobs:
           printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
           chmod +x "$RUNNER_TEMP/shim/make"
           export PATH="$RUNNER_TEMP/shim:$PATH"
-          ulimit -n 65536 || ulimit -n 8192
+          # TiKV refuses to start below 82920 open files; the runner's hard limit is 65536.
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          # Run inside the cluster script (cwd tests/integrationtest, NEXT_GEN=1):
+          # start the Rust tidb-server with the flags run-tests.sh would pass,
+          # wait until it accepts connections (first bootstrap can be slow),
+          # then run the corpus against that port.
+          cat > "$RUNNER_TEMP/run-it.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          "$TIDB_SERVER" -V
+          "$TIDB_SERVER" -P 4000 -status 10080 -config disable_new_collation.toml \
+            -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
+            > integration-test.out 2>&1 &
+          pid=$!
+          ready=0
+          for i in $(seq 1 900); do
+            if (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null; then ready=1; break; fi
+            kill -0 $pid 2>/dev/null || { echo "tidb-server exited before it was ready"; exit 1; }
+            sleep 1
+          done
+          [ $ready = 1 ] || { echo "tidb-server not ready after 900 s"; exit 1; }
+          echo "tidb-server accepts connections after ${i}s"
+          start=$SECONDS
+          ./run-tests.sh -P 4000 -d n ${IT_TESTS:+-t "$IT_TESTS"}
+          rc=$?
+          echo "corpus took $((SECONDS - start))s, exit $rc"
+          if kill -0 $pid 2>/dev/null; then echo "tidb-server still running"; else echo "tidb-server DIED during the run"; fi
+          kill $pid 2>/dev/null
+          exit $rc
+          SH
+          chmod +x "$RUNNER_TEMP/run-it.sh"
+          cd tests/integrationtest
+          ln -sfn "$GITHUB_WORKSPACE/bin" bin
           set -o pipefail
           timeout --signal=INT 120m \
-            tests/integrationtest/run-tests-next-gen.sh -s "$TIDB_SERVER" -d n ${{ inputs.tests }} 2>&1 | tee "$RUNNER_TEMP/it.out"
+            ../realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/it.out"
       - name: Summary
         if: always()
         run: |
           out="$RUNNER_TEMP/it.out"
-          ok=$(grep -c 'run test \[.*\] ok' "$out" || true)
-          err=$(grep -c 'run test \[.*\] err' "$out" || true)
+          ok=$(grep -c 'run test \[[^]]*\] ok' "$out" || true)
+          err=$(grep -c 'run test \[[^]]*\] err' "$out" || true)
           {
             echo "### integrationtest on next-gen ($PD_TAG / $TIKV_TAG)"
             echo "passed: $ok, failed: $err"
