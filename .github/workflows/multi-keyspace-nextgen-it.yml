@@ -37,7 +37,8 @@ on:
         default: ddl/bdr_mode
 
 concurrency:
-  group: multi-keyspace-nextgen-it-${{ github.ref }}-${{ inputs.pd_tag }}-${{ inputs.tikv_tag }}-${{ inputs.new_collation }}-${{ inputs.split_table }}-${{ inputs.tests }}-${{ inputs.setup_sql }}-${{ inputs.skip }}
+  # Pushes replace each other; manual runs (each with its own inputs) never cancel anything.
+  group: multi-keyspace-nextgen-it-${{ github.event_name == 'push' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
