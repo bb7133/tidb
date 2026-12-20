@@ -138,6 +138,9 @@ jobs:
           cat > "$RUNNER_TEMP/run-it.sh" <<'SH'
           #!/usr/bin/env bash
           set -u
+          # The recordings assume the server runs in Asia/Shanghai (run-tests.sh sets TZ
+          # only for the server it starts itself).
+          export TZ=Asia/Shanghai
           "$TIDB_SERVER" -V
           # The config run-tests.sh would pick for -d; first bootstrap fixes the collation mode.
           if [ "$IT_NEW_COLLATION" = n ]; then cfg=disable_new_collation.toml; else cfg=config.toml; fi
