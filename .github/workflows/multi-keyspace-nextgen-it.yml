@@ -246,10 +246,29 @@ jobs:
           exit 0
           SH
           chmod +x "$RUNNER_TEMP/run-it.sh"
+          # The cluster script and configs, copied so TiKV can be capped without
+          # editing upstream files: by default each of the three TiKVs sizes itself
+          # for the whole machine (12 GB memory limit, 5.6 GB block cache), and a
+          # runner has 16 GB. The script finds the configs relative to itself.
+          rt="$RUNNER_TEMP/realtikvtest"
+          mkdir -p "$rt/scripts" "$rt/configs"
+          cp -r ../realtikvtest/scripts/next-gen "$rt/scripts/"
+          cp -r ../realtikvtest/configs/next-gen "$rt/configs/"
+          { echo 'memory-usage-limit = "3GiB"'; cat ../realtikvtest/configs/next-gen/tikv.toml
+            printf '\n[storage.block-cache]\ncapacity = "1GiB"\n'; } > "$rt/configs/next-gen/tikv.toml"
+          # Memory and disk once a minute, so a runner that dies shows why.
+          ( while sleep 60; do
+              mem=$(free -m | awk '/^Mem:/ {print $7}'); disk=$(df -m --output=avail / | tail -1)
+              echo "$(date -u +%T) available memory ${mem} MB, disk ${disk} MB" >> "$RUNNER_TEMP/resources.out"
+              if [ "$mem" -lt 1500 ]; then
+                echo "::warning::low memory: ${mem} MB available"
+                ps -eo rss=,comm= --sort=-rss | head -8 | awk '{printf "  %s %d MB\n", $2, $1/1024}'
+              fi
+            done ) &
           ln -sfn "$GITHUB_WORKSPACE/bin" bin
           set -o pipefail
           timeout --signal=INT 65m \
-            ../realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/cluster.out"
+            "$rt/scripts/next-gen/bootstrap-test-with-cluster.sh" "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/cluster.out"
       - name: Results
         if: always()
         env:
@@ -283,6 +302,7 @@ jobs:
           PY
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP"/*.out tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          echo "--- memory and disk"; cat "$RUNNER_TEMP/resources.out" || true
           echo "--- tail of tidb-server.log"; tail -30 tests/integrationtest/tidb-server.log || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
