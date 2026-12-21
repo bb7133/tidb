@@ -1,0 +1,100 @@
+# Temporary A/B (fork only, not for upstream): does the Go tidb-server (nextgen
+# build of this tree) also wait ~40 s per CREATE TABLE on the public 2025
+# next-gen cluster, as the Rust tidb-server does (bb7133/tidb run 50580082999)?
+name: nextgen-split-ab
+
+on:
+  push:
+    branches: [mk/nextgen-ab]
+
+permissions:
+  contents: read
+
+env:
+  OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
+  PD_TAG: master-next-gen_linux_amd64
+  TIKV_TAG: v8.5.4-nextgen.202510.10_linux_amd64
+
+jobs:
+  go-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Build Go tidb-server (nextgen)
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client psmisc
+          NEXT_GEN=1 make server
+          bin/tidb-server -V
+      - name: Download PD, TiKV and tikv-worker
+        run: |
+          layer() {
+            local digest
+            digest=$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+                "$OCI_HUB/$1/manifests/$2" | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          print(next(l["digest"] for l in m["layers"]
+                     if re.match(sys.argv[1], l["annotations"]["org.opencontainers.image.title"])))' "$3")
+            curl -fsSL --retry 3 "$OCI_HUB/$1/blobs/$digest" | tar xz -C bin
+          }
+          layer tikv/pd/package "$PD_TAG" '^pd-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-worker-v.*\.tar\.gz$'
+          ls -la bin
+      - name: Measure DDL with the Go server (split-table on, the default)
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
+          chmod +x "$RUNNER_TEMP/shim/make"
+          export PATH="$RUNNER_TEMP/shim:$PATH"
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          cat > "$RUNNER_TEMP/ab.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          export TZ=Asia/Shanghai
+          "$GITHUB_WORKSPACE/bin/tidb-server" -P 4000 -status 10080 -config config.toml \
+            -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
+            > tidb-server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 900); do
+            if (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null; then break; fi
+            kill -0 $pid 2>/dev/null || { echo "tidb-server exited"; exit 1; }
+            sleep 1
+          done
+          echo "RESULT go tidb-server accepts connections after ${i}s"
+          sql() { mysql -h127.0.0.1 -P4000 -uroot "$@"; }
+          sql -e "select @@global.tidb_redact_log, @@version" || true
+          sql -e "create database ab"
+          t() { local s=$(date +%s.%N); sql ab -e "$1"; echo "RESULT $(python3 -c "print(f'{$(date +%s.%N)-$s:.1f}')") s: $1"; }
+          t "create table t1(a int primary key, b int, key(b))"
+          t "create table t2(a int)"
+          t "create table t3(a int)"
+          t "truncate table t2"
+          t "create table p(a int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))"
+          t "alter table p add partition (partition p2 values less than (30))"
+          t "alter table t3 partition by hash(a) partitions 4"
+          kill $pid
+          echo "RESULT tikv 'prepare split error' lines: $(cat tikv*.log | grep -c 'prepare split error')"
+          echo "RESULT tidb split failures: $(grep -ci 'split.*fail\|fail.*split' tidb-server.log)"
+          SH
+          chmod +x "$RUNNER_TEMP/ab.sh"
+          cd tests/integrationtest
+          ln -sfn "$GITHUB_WORKSPACE/bin" bin
+          set -o pipefail
+          timeout --signal=INT 30m ../realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh "$RUNNER_TEMP/ab.sh" 2>&1 | tee "$RUNNER_TEMP/ab.out"
+      - name: Summary
+        if: always()
+        run: |
+          grep RESULT "$RUNNER_TEMP/ab.out" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          mkdir -p "$RUNNER_TEMP/logs"; cp "$RUNNER_TEMP/ab.out" tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: split-ab-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
