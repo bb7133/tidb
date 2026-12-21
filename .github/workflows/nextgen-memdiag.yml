@@ -1,0 +1,131 @@
+# Temporary (fork only): run the integrationtest cases one at a time against the
+# Rust tidb-server built in run 50736629575 (multi-keyspace aa27aca9) and record
+# tidb-server's RSS after each case. If the server is killed (10 GB cgroup cap),
+# restart it and go on. Four shards, the same split as the CI workflow.
+name: nextgen-memdiag
+
+on:
+  push:
+    branches: [mk/nextgen-memdiag]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
+  PD_TAG: master-next-gen_linux_amd64
+  TIKV_TAG: v8.5.4-nextgen.202510.10_linux_amd64
+
+jobs:
+  memdiag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends psmisc mysql-client
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tidb-server-nextgen
+          path: ${{ runner.temp }}/server
+          run-id: 50736629575
+          github-token: ${{ github.token }}
+      - run: chmod +x "$RUNNER_TEMP/server/tidb-server" && echo "TIDB_SERVER=$RUNNER_TEMP/server/tidb-server" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache: false
+      - name: mysql-tester
+        working-directory: tests/integrationtest
+        run: |
+          rev=$(grep -o 'mysql-tester/src@[0-9a-f]*' run-tests.sh | head -1 | cut -d@ -f2)
+          GOBIN=$PWD go install "github.com/pingcap/mysql-tester/src@$rev" && mv src mysql_tester
+      - name: PD, TiKV, tikv-worker
+        run: |
+          mkdir -p bin
+          layer() {
+            local digest
+            digest=$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$OCI_HUB/$1/manifests/$2" | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          print(next(l["digest"] for l in m["layers"] if re.match(sys.argv[1], l["annotations"]["org.opencontainers.image.title"])))' "$3")
+            curl -fsSL --retry 3 "$OCI_HUB/$1/blobs/$digest" | tar xz -C bin
+          }
+          layer tikv/pd/package "$PD_TAG" '^pd-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-worker-v.*\.tar\.gz$'
+      - name: Cases of this shard
+        working-directory: tests/integrationtest
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -I - <<'PY'
+          import os, pathlib
+          weight = {"ddl/partition": 1181, "ddl/reorg_partition": 976, "ddl/integration": 732, "table/partition": 648, "planner/core/issuetest/planner_issue": 295, "executor/split_table": 244, "executor/foreign_key": 175, "infoschema/tables": 142, "globalindex/ddl": 127, "ddl/modify_column": 111, "executor/infoschema_reader": 107, "partition": 87, "explain_complex_stats": 82, "globalindex/information_schema": 69, "session/common": 57, "infoschema/v2": 50, "planner/core/partition_pruner": 49, "ddl/db_partition": 44, "executor/sample": 43, "planner/core/memtable_predicate_extractor": 42, "planner/core/plan_cache": 33, "statistics/lock_table_stats": 33, "session/privileges": 32, "expression/builtin": 30}
+          cases = sorted(str(p.relative_to("t").with_suffix("")) for p in pathlib.Path("t").rglob("*.test"))
+          n, me = 4, int(os.environ["SHARD"]) - 1
+          load, sh = [0] * n, [[] for _ in range(n)]
+          for c in sorted(cases, key=lambda c: (-weight.get(c, 5), c)):
+              i = min(range(n), key=lambda i: (load[i], i)); load[i] += weight.get(c, 5); sh[i].append(c)
+          mine = sorted(sh[me])
+          order = [c for c in ("show", "infoschema") if c in mine] + [c for c in mine if c not in ("show", "infoschema", "ddl/bdr_mode")]
+          open(os.environ["RUNNER_TEMP"] + "/cases.txt", "w").write("\n".join(order) + "\n")
+          print(len(order), "cases")
+          PY
+      - name: One case at a time
+        working-directory: tests/integrationtest
+        env:
+          LOG_LEVEL: info
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
+          chmod +x "$RUNNER_TEMP/shim/make"; export PATH="$RUNNER_TEMP/shim:$PATH"
+          sudo prlimit --pid $$ --nofile=1048576:1048576; ulimit -n 1048576
+          cat > "$RUNNER_TEMP/diag.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          export TZ=Asia/Shanghai
+          { echo "split-table = false"; cat config.toml; } > "$RUNNER_TEMP/it-config.toml"
+          cg=/sys/fs/cgroup/it-tidb-server
+          sudo mkdir -p $cg; echo 10G | sudo tee $cg/memory.max >/dev/null; echo 0 | sudo tee $cg/memory.swap.max >/dev/null 2>&1 || true
+          start() {
+            sh -c 'echo $$ | sudo tee '"$cg"'/cgroup.procs >/dev/null; exec "$@"' sh "$TIDB_SERVER" -P 4000 -status 10080 \
+              -config "$RUNNER_TEMP/it-config.toml" -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM \
+              --tidb-service-scope dxf_service >> tidb-server.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 300); do (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null && break; sleep 1; done
+            mysql -h127.0.0.1 -P4000 -uroot -e "SET GLOBAL tidb_redact_log = OFF" || true
+            echo "RESTART pid=$pid rss=$(rss)"
+          }
+          rss() { awk '/VmRSS/ {print int($2/1024)}' /proc/$pid/status 2>/dev/null || echo 0; }
+          start
+          echo "RSS_MB_AFTER_START $(rss)"
+          while read -r c; do
+            before=$(rss); t0=$SECONDS
+            ./run-tests.sh -P 4000 -d y -t "$c" > "$RUNNER_TEMP/case.out" 2>&1
+            ok=$(grep -c "run test \[$c\] ok" "$RUNNER_TEMP/case.out")
+            if kill -0 $pid 2>/dev/null; then after=$(rss); died=; else after=KILLED; died=1; fi
+            echo -e "CASE\t$c\t$before\t$after\t$((SECONDS - t0))\t$ok"
+            [ -n "$died" ] && start
+          done < "$RUNNER_TEMP/cases.txt"
+          kill $pid 2>/dev/null; exit 0
+          SH
+          chmod +x "$RUNNER_TEMP/diag.sh"
+          ln -sfn "$GITHUB_WORKSPACE/bin" bin
+          timeout --signal=INT 105m ../realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh "$RUNNER_TEMP/diag.sh" 2>&1 | tee "$RUNNER_TEMP/diag.out" | grep --line-buffered -E "^CASE|RESTART|RSS_MB"
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### shard ${{ matrix.shard }}: RSS (MB) per case"; echo; echo "| case | before | after | delta | s | ok |"; echo "|---|---|---|---|---|---|"
+            grep -E "^CASE" "$RUNNER_TEMP/diag.out" | awk -F'\t' '{d=($4=="KILLED")?"KILLED":$4-$3; print "| "$2" | "$3" | "$4" | "d" | "$5" | "$6" |"}'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^CASE" "$RUNNER_TEMP/diag.out" > "$RUNNER_TEMP/memdiag-${{ matrix.shard }}.tsv" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: memdiag-${{ matrix.shard }}
+          path: ${{ runner.temp }}/memdiag-${{ matrix.shard }}.tsv
+          retention-days: 7
