@@ -1,0 +1,106 @@
+# Temporary (fork only): which statements make tidb-server's RSS grow?
+# Same cluster as the CI workflow; binaries reused from earlier runs:
+# new = aa27aca90b (run 50736629575), old = a0fd96e6e (run 50730793933).
+name: nextgen-memdiag2
+
+on:
+  push:
+    branches: [mk/nextgen-memdiag2]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
+  PD_TAG: master-next-gen_linux_amd64
+  TIKV_TAG: v8.5.4-nextgen.202510.10_linux_amd64
+
+jobs:
+  loops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: new
+            run: 50736629575
+          - build: old
+            run: 50730793933
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends psmisc mysql-client
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tidb-server-nextgen
+          path: ${{ runner.temp }}/server
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - run: chmod +x "$RUNNER_TEMP/server/tidb-server" && echo "TIDB_SERVER=$RUNNER_TEMP/server/tidb-server" >> "$GITHUB_ENV"
+      - name: PD, TiKV, tikv-worker
+        run: |
+          mkdir -p bin
+          layer() {
+            local digest
+            digest=$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$OCI_HUB/$1/manifests/$2" | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          print(next(l["digest"] for l in m["layers"] if re.match(sys.argv[1], l["annotations"]["org.opencontainers.image.title"])))' "$3")
+            curl -fsSL --retry 3 "$OCI_HUB/$1/blobs/$digest" | tar xz -C bin
+          }
+          layer tikv/pd/package "$PD_TAG" '^pd-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-worker-v.*\.tar\.gz$'
+      - name: Loops
+        working-directory: tests/integrationtest
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
+          chmod +x "$RUNNER_TEMP/shim/make"; export PATH="$RUNNER_TEMP/shim:$PATH"
+          sudo prlimit --pid $$ --nofile=1048576:1048576; ulimit -n 1048576
+          cat > "$RUNNER_TEMP/loops.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          export TZ=Asia/Shanghai
+          { echo "split-table = false"; cat config.toml; } > "$RUNNER_TEMP/it-config.toml"
+          cg=/sys/fs/cgroup/it-tidb-server
+          sudo mkdir -p $cg; echo 10G | sudo tee $cg/memory.max >/dev/null
+          start() {
+            sh -c 'echo $$ | sudo tee '"$cg"'/cgroup.procs >/dev/null; exec "$@"' sh "$TIDB_SERVER" -P 4000 -status 10080 \
+              -config "$RUNNER_TEMP/it-config.toml" -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM \
+              --tidb-service-scope dxf_service >> tidb-server.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 300); do (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null && break; sleep 1; done
+            sleep 5
+          }
+          stop() { kill $pid; wait $pid 2>/dev/null; sleep 2; }
+          rss() { awk '/VmRSS/ {print int($2/1024)}' /proc/$pid/status 2>/dev/null || echo KILLED; }
+          sql() { mysql -h127.0.0.1 -P4000 -uroot -N "$@"; }
+          # gen <name> <rounds> <statements per round, %d = round*100+i>
+          measure() {
+            local name=$1 rounds=$2 body=$3
+            echo "RESULT $name round=0 rss=$(rss)"
+            for r in $(seq 1 "$rounds"); do
+              python3 -I -c "import sys; r=int(sys.argv[1]); b=sys.argv[2]; print(''.join(b.replace('%d', str(r*100+i)) for i in range(100)))" "$r" "$body" | sql d > /dev/null 2>"$RUNNER_TEMP/err.txt" || head -2 "$RUNNER_TEMP/err.txt"
+              echo "RESULT $name round=$r stmts=$((r*100)) rss=$(rss)"
+              kill -0 $pid 2>/dev/null || break
+            done
+          }
+          start; sql -e "create database d; create table d.t(a int primary key, b int); insert into d.t values (1,1),(2,2),(3,3)"
+          measure select 10 "select * from t where a = 2; select count(*) from t;"
+          stop; start
+          measure create_drop 10 "create table t%d(a int primary key, b int, key(b)); drop table t%d;"
+          stop; start
+          measure create_keep 10 "create table k%d(a int primary key, b int, key(b));"
+          stop; start
+          measure add_column 5 "alter table t add column c%d int;"
+          stop
+          exit 0
+          SH
+          chmod +x "$RUNNER_TEMP/loops.sh"
+          ln -sfn "$GITHUB_WORKSPACE/bin" bin
+          timeout --signal=INT 50m ../realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh "$RUNNER_TEMP/loops.sh" 2>&1 | tee "$RUNNER_TEMP/loops.out" | grep --line-buffered -E "RESULT|ERROR"
+      - name: Summary
+        if: always()
+        run: grep RESULT "$RUNNER_TEMP/loops.out" | sed 's/^/${{ matrix.build }} /' | tee -a "$GITHUB_STEP_SUMMARY"
