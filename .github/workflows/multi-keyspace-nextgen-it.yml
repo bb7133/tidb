@@ -51,6 +51,9 @@ on:
       tikv_tag:
         description: tag of tikv/tikv/package (tikv-server and tikv-worker)
         default: v8.5.4-nextgen.202510.10_linux_amd64
+      setup_sql:
+        description: extra SQL run once before the cases (e.g. set global tidb_server_memory_limit = '4GB')
+        default: ""
 
 concurrency:
   # A new push to a pull request replaces its running tests; manual runs never
@@ -198,6 +201,7 @@ jobs:
       - name: Integration tests
         working-directory: tests/integrationtest
         env:
+          IT_SETUP_SQL: ${{ inputs.setup_sql }}
           # mysql-tester prints "run test [...] ok" only at info level.
           LOG_LEVEL: info
         run: |
@@ -247,6 +251,10 @@ jobs:
           # and EXPLAIN output (tidb_redact_log defaults to ON).
           mysql -h127.0.0.1 -P4000 -uroot -e "SET GLOBAL tidb_redact_log = OFF" \
             || { echo "::error::could not turn tidb_redact_log off"; exit 2; }
+          if [ -n "${IT_SETUP_SQL:-}" ]; then
+            echo "setup SQL: $IT_SETUP_SQL"
+            mysql -h127.0.0.1 -P4000 -uroot -e "$IT_SETUP_SQL" || { echo "::error::setup SQL failed"; exit 2; }
+          fi
           ./run-tests.sh -P 4000 -d y -t "$IT_CASES" > "$RUNNER_TEMP/it-main.out" 2>&1
           echo "main run exit $?"
           if [ -n "$IT_LAST" ]; then
@@ -320,7 +328,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP"/*.out tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
           # Profiles tidb-server writes when its memory use crosses the alarm ratio.
-          cp -R tests/integrationtest/oom_record "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          # (tarred: their directory names contain ':', which artifacts refuse).
+          [ -d tests/integrationtest/oom_record ] && tar czf "$RUNNER_TEMP/logs/oom_record.tar.gz" -C tests/integrationtest oom_record || true
           echo "--- memory and disk"; cat "$RUNNER_TEMP/resources.out" || true
           echo "--- tail of tidb-server.log"; tail -30 tests/integrationtest/tidb-server.log || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
